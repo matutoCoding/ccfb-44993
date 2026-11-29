@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" href="data:," />
+    <title>GPU 自检</title>
+  </head>
+  <body>
+    <pre id="out">pending…</pre>
+    <script type="module">
+      const out = document.getElementById('out');
+      const log = (msg) => { out.textContent += '\n' + msg; };
+      try {
+        const { seedDials, SEED_PHOSPHORS, SEED_PROCESSES, seedChargePlans } = await import('/src/core/seed.ts');
+        const { LumeRenderer } = await import('/src/gpu/LumeRenderer.ts');
+        const { runParityCheck } = await import('/src/gpu/parity.ts');
+
+        if (!navigator.gpu) { log('RESULT: NO_WEBGPU'); document.title = 'NO_WEBGPU'; throw new Error('no webgpu'); }
+        const adapter = await navigator.gpu.requestAdapter();
+        log('adapter: ' + (adapter ? 'ok' : 'null'));
+        const device = await adapter.requestDevice();
+        device.addEventListener('uncapturederror', (e) => log('GPU ERROR: ' + e.error.message));
+
+        const dial = seedDials()[0];
+        const charge = seedChargePlans()[0];
+        const rc = { phosphor: SEED_PHOSPHORS[0], process: SEED_PROCESSES[0], charge };
+
+        const canvas = document.createElement('canvas');
+        canvas.width = 800; canvas.height = 800;
+        document.body.append(canvas);
+        const r = new LumeRenderer(canvas);
+        await r.init();
+        r.setDial(dial);
+        r.setContext(rc);
+        log('blocks: ' + dial.lumeBlocks.length);
+
+        const probeAt = (x, y) => {
+          const tmp = document.createElement('canvas');
+          tmp.width = 800; tmp.height = 800;
+          const tctx = tmp.getContext('2d');
+          tctx.drawImage(canvas, 0, 0);
+          const d = tctx.getImageData(x, y, 1, 1).data;
+          return `(${d[0]},${d[1]},${d[2]})`;
+        };
+
+        for (const t of [0, 10, 60, 480]) {
+          r.render({ timeMin: t, adaptMin: Math.min(t, 30), dialRotation: 0.4, handAngleMin: 1.05, bloom: 0.9, qcHighlight: 0, ambient: 0.06 });
+        }
+        r.setQcFailures([dial.lumeBlocks[1].id]);
+        r.render({ timeMin: 480, adaptMin: 30, dialRotation: 0.4, handAngleMin: 1.05, bloom: 0.9, qcHighlight: 1, ambient: 0.06 });
+        await device.queue.onSubmittedWorkDone();
+        log('render frames ok, gpuFrameMs=' + r.gpuFrameMs.toFixed(2));
+        // 暗处底色应保持很暗(蓝通道历史 bug 回归探针)
+        log(`pixel center=${probeAt(400, 400)} marker12=${probeAt(400, 88)} outside=${probeAt(40, 40)}`);
+
+        const parity = await runParityCheck(SEED_PHOSPHORS[0], SEED_PROCESSES[0].seed);
+        log('parity samples: ' + parity.sampleCount + ' ok=' + parity.ok);
+        for (const f of parity.fields) log('  ' + f.key.padEnd(14) + ' rel=' + f.maxRelError.toExponential(2) + ' abs=' + f.maxAbsError.toExponential(2));
+
+        for (const d of seedDials()) {
+          r.setDial(d);
+          r.render({ timeMin: 30, adaptMin: 10, dialRotation: 0, handAngleMin: 0.5, bloom: 0.9, qcHighlight: 0, ambient: 0.06 });
+        }
+        await device.queue.onSubmittedWorkDone();
+        log('all 3 dials rendered: ok');
+
+        const pass = parity.ok;
+        log('RESULT: ' + (pass ? 'PASS' : 'FAIL'));
+        document.title = pass ? 'GPU_SELFTEST_PASS' : 'GPU_SELFTEST_FAIL';
+      } catch (e) {
+        log('EXCEPTION: ' + (e?.stack || e));
+        log('RESULT: FAIL');
+        document.title = 'GPU_SELFTEST_FAIL';
+      }
+    </script>
+  </body>
+</html>
